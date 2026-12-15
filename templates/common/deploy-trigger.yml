@@ -1,0 +1,80 @@
+# Hybrid deploy: app pipeline triggers devops/central-deploy.
+# SSH_PRIVATE_KEY and pull credentials live ONLY in central-deploy.
+#
+# Compose mode — set on the concrete job / deployment:
+#   APP_NAME, IMAGE_TAG, DEPLOY_ENV (staging|production)
+#   ENV_CONTENT                (optional .env payload; Variable or File)
+#   UPSTREAM_SHA               (optional; defaults to CI_COMMIT_SHA — used by rollback)
+# Host, user, deploy path and allowed image path are resolved by the
+# receiver from central data only (inventory/apps.tsv + central variables).
+#
+# Requires group variable CENTRAL_DEPLOY_TRIGGER_TOKEN (pipeline trigger token
+# owned by a central-deploy Maintainer bot). The downstream pipeline runs as
+# that bot, so app developers need only Reporter on central-deploy.
+# The job does not wait for the downstream result; follow the printed URL.
+#
+# Ansible mode — set:
+#   APP_NAME, APP_KEY, DEPLOY_ENV, ENV_FILE
+#   IMAGE_DEPLOY_TAG, HOST_PORT
+#   UPSTREAM_PROJECT_PATH (defaults to CI_PROJECT_PATH)
+#   REGISTRY_URL, REGISTRY_USER, REGISTRY_PASSWORD (as needed)
+# Ansible still uses the trigger keyword: its playbook comes from the app repo
+# and runs with the SSH key, so it must not be reachable via the shared token.
+
+.trigger_central_compose:
+  stage: deploy
+  image: alpine:latest
+  tags:
+    - <YOUR_RUNNER_TAG_NAME>
+  variables:
+    UPSTREAM_SHA: $CI_COMMIT_SHA
+  script:
+    - |
+      set -eu
+      : "${CENTRAL_DEPLOY_TRIGGER_TOKEN:?CENTRAL_DEPLOY_TRIGGER_TOKEN is empty (protected group variable; branch must be protected)}"
+      : "${APP_NAME:?APP_NAME is empty}" "${IMAGE_TAG:?IMAGE_TAG is empty}" "${DEPLOY_ENV:?DEPLOY_ENV is empty}"
+      UPSTREAM_SHA="${UPSTREAM_SHA:-$CI_COMMIT_SHA}"
+      echo "Triggering central deploy: app=${APP_NAME} env=${DEPLOY_ENV} image=${IMAGE_TAG} sha=${UPSTREAM_SHA}"
+      command -v curl >/dev/null 2>&1 || apk add --no-cache curl >/dev/null
+      ENV_PAYLOAD="${ENV_CONTENT:-}"
+      if [ -n "$ENV_PAYLOAD" ] && [ -f "$ENV_PAYLOAD" ]; then
+        ENV_PAYLOAD="$(cat "$ENV_PAYLOAD")"
+      fi
+      if ! RESPONSE="$(curl --fail-with-body -sS -X POST \
+          --form-string "token=${CENTRAL_DEPLOY_TRIGGER_TOKEN}" \
+          --form-string "ref=main" \
+          --form-string "variables[DEPLOY_MODE]=compose" \
+          --form-string "variables[UPSTREAM_APP_NAME]=${APP_NAME}" \
+          --form-string "variables[UPSTREAM_IMAGE_TAG]=${IMAGE_TAG}" \
+          --form-string "variables[UPSTREAM_SHA]=${UPSTREAM_SHA}" \
+          --form-string "variables[UPSTREAM_PROJECT_PATH]=${CI_PROJECT_PATH}" \
+          --form-string "variables[DEPLOY_ENV]=${DEPLOY_ENV}" \
+          --form-string "variables[ENV_CONTENT]=${ENV_PAYLOAD}" \
+          "${CI_API_V4_URL}/projects/devops%2Fcentral-deploy/trigger/pipeline")"; then
+        echo "ERROR: trigger request failed: ${RESPONSE:-no response}" >&2
+        exit 1
+      fi
+      printf '%s\n' "$RESPONSE" | sed -n 's/^{[^{}]*"web_url":"\([^"]*\)".*/Downstream pipeline: \1/p'
+
+.trigger_central_ansible:
+  stage: deploy
+  variables:
+    DEPLOY_MODE: "ansible"
+    UPSTREAM_APP_NAME: $APP_NAME
+    UPSTREAM_PROJECT_PATH: $CI_PROJECT_PATH
+    UPSTREAM_SHA: $CI_COMMIT_SHA
+    DEPLOY_ENV: $DEPLOY_ENV
+    ENV_FILE: $ENV_FILE
+    IMAGE_DEPLOY_TAG: $IMAGE_DEPLOY_TAG
+    HOST_PORT: $HOST_PORT
+    REGISTRY_URL: $REGISTRY_URL
+    REGISTRY_DOCKER_REPO: $REGISTRY_DOCKER_REPO
+    REGISTRY_USER: $REGISTRY_USER
+    REGISTRY_PASSWORD: $REGISTRY_PASSWORD
+    REPLICAS: $REPLICAS
+  trigger:
+    project: devops/central-deploy
+    branch: main
+    strategy: depend
+    forward:
+      pipeline_variables: true

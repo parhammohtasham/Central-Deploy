@@ -1,0 +1,78 @@
+# Concrete Hybrid ansible pipeline (build + trigger).
+# Requires: APP_NAME, APP_KEY, HOST_PORT
+# Optional: REGISTRY_DOCKER_REPO (default docker-hosted)
+# Env files from app: ENV_STAGING, ENV_PRODUCTION
+# Host/user resolved in central via APP_KEY.
+
+variables:
+  STAGING_BRANCH: "staging"
+  PRODUCTION_BRANCH: "main"
+  REGISTRY_DOCKER_REPO: "docker-hosted"
+  HOST_PORT: "8080"
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+      when: never
+    - when: always
+
+build:
+  stage: build
+  tags:
+    - build
+    - docker
+  rules:
+    - if: $CI_COMMIT_BRANCH == $STAGING_BRANCH || $CI_COMMIT_BRANCH == $PRODUCTION_BRANCH
+  script:
+    - |
+      set -eu
+      : "${REGISTRY_URL:?REGISTRY_URL is required}"
+      : "${REGISTRY_USER:?REGISTRY_USER is required}"
+      : "${REGISTRY_PASSWORD:?REGISTRY_PASSWORD is required}"
+      IMAGE_REPO="${REGISTRY_URL}/${REGISTRY_DOCKER_REPO}/${APP_NAME}"
+      IMAGE_TAG="${CI_COMMIT_SHORT_SHA}"
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        DEPLOY_TAG="latest"
+      else
+        DEPLOY_TAG="$CI_COMMIT_REF_SLUG"
+      fi
+      echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY_URL" -u "$REGISTRY_USER" --password-stdin
+      docker build \
+        --provenance=false \
+        --sbom=false \
+        ${DOCKER_PULL_REGISTRY:+--build-arg DOCKER_PULL_REGISTRY="$DOCKER_PULL_REGISTRY"} \
+        -t "$IMAGE_REPO:$IMAGE_TAG" -t "$IMAGE_REPO:$DEPLOY_TAG" .
+      docker push "$IMAGE_REPO:$IMAGE_TAG"
+      docker push "$IMAGE_REPO:$DEPLOY_TAG"
+
+trigger_deploy_staging:
+  extends: .trigger_central_ansible
+  needs:
+    - build
+  rules:
+    - if: $CI_COMMIT_BRANCH == $STAGING_BRANCH
+  variables:
+    DEPLOY_ENV: "staging"
+    ENV_FILE: $ENV_STAGING
+    IMAGE_DEPLOY_TAG: "staging"
+    HOST_PORT: $HOST_PORT
+    REGISTRY_URL: $REGISTRY_URL
+    REGISTRY_DOCKER_REPO: $REGISTRY_DOCKER_REPO
+    REGISTRY_USER: $REGISTRY_USER
+    REGISTRY_PASSWORD: $REGISTRY_PASSWORD
+
+trigger_deploy_production:
+  extends: .trigger_central_ansible
+  needs:
+    - build
+  rules:
+    - if: $CI_COMMIT_BRANCH == $PRODUCTION_BRANCH
+  variables:
+    DEPLOY_ENV: "production"
+    ENV_FILE: $ENV_PRODUCTION
+    IMAGE_DEPLOY_TAG: "latest"
+    HOST_PORT: $HOST_PORT
+    REGISTRY_URL: $REGISTRY_URL
+    REGISTRY_DOCKER_REPO: $REGISTRY_DOCKER_REPO
+    REGISTRY_USER: $REGISTRY_USER
+    REGISTRY_PASSWORD: $REGISTRY_PASSWORD

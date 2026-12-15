@@ -1,0 +1,127 @@
+# Manual rollback for Hybrid compose apps.
+# Run pipeline (web/api) with:
+#   ROLLBACK_SHA  — commit to redeploy (short or full)
+#   DEPLOY_ENV    — staging | production
+#
+# Requires (from deployments/*.yml): APP_NAME, REGISTRY_IMAGE_PATH
+# Optional: DOCKERFILE_PATH, DOCKER_BUILD_CONTEXT, DOCKER_EXTRA_ARGS
+# Env payload: STAGING_ENV / PRODUCTION_ENV_IR / PRODUCTION_ENV (current CI vars)
+#
+# Protect GitLab environments staging/production (Deploy = Maintainers) so only
+# Maintainers can play this job.
+
+.rollback_compose:
+  stage: deploy
+  image: docker:24.0.5-cli
+  tags:
+    - <YOUR_RUNNER_TAG_NAME>
+  timeout: 45m
+  resource_group: $DEPLOY_ENV-$APP_NAME
+  needs: []
+  variables:
+    GIT_DEPTH: "0"
+  environment:
+    name: $DEPLOY_ENV
+  rules:
+    - if: ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $ROLLBACK_SHA
+      when: manual
+    - when: never
+  script:
+    - |
+      set -eu
+      : "${ROLLBACK_SHA:?set ROLLBACK_SHA to the commit SHA to redeploy}"
+      : "${DEPLOY_ENV:?set DEPLOY_ENV to staging or production}"
+      : "${APP_NAME:?APP_NAME is empty}"
+      : "${REGISTRY_IMAGE_PATH:?REGISTRY_IMAGE_PATH is empty}"
+      : "${CENTRAL_DEPLOY_TRIGGER_TOKEN:?CENTRAL_DEPLOY_TRIGGER_TOKEN is empty (protected group variable; branch must be protected)}"
+      REGISTRY_HOST="${REGISTRY_HOST:-<YOUR_REGISTRY_HOST>}"
+      DOCKER_BUILD_CONTEXT="${DOCKER_BUILD_CONTEXT:-.}"
+      DOCKERFILE_PATH="${DOCKERFILE_PATH:-Dockerfile}"
+
+      case "$DEPLOY_ENV" in
+        staging|production) ;;
+        *)
+          echo "ERROR: DEPLOY_ENV must be staging or production (got '${DEPLOY_ENV}')" >&2
+          exit 1
+          ;;
+      esac
+
+      echo "=== ROLLBACK AUDIT ==="
+      echo "app=${APP_NAME}"
+      echo "deploy_env=${DEPLOY_ENV}"
+      echo "rollback_sha_input=${ROLLBACK_SHA}"
+      echo "pipeline=${CI_PIPELINE_URL:-}"
+      echo "actor=${GITLAB_USER_LOGIN:-unknown}"
+      echo "project=${CI_PROJECT_PATH}"
+      echo "======================"
+
+      command -v git >/dev/null 2>&1 || apk add --no-cache git >/dev/null
+      command -v curl >/dev/null 2>&1 || apk add --no-cache curl >/dev/null
+
+      echo "Resolving ${ROLLBACK_SHA}..."
+      if ! git cat-file -e "${ROLLBACK_SHA}^{commit}" 2>/dev/null; then
+        git fetch --depth 1 origin "${ROLLBACK_SHA}" \
+          || git fetch origin "${ROLLBACK_SHA}"
+      fi
+      git checkout -q "${ROLLBACK_SHA}"
+      FULL_SHA="$(git rev-parse HEAD)"
+      echo "Resolved full SHA: ${FULL_SHA}"
+
+      case "$DEPLOY_ENV" in
+        staging)
+          IMAGE_TAG="${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:staging-${FULL_SHA}"
+          ENV_PAYLOAD="${STAGING_ENV:-}"
+          ;;
+        production)
+          IMAGE_TAG="${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:${FULL_SHA}"
+          if [ -n "${PRODUCTION_ENV_IR:-}" ]; then
+            ENV_PAYLOAD="${PRODUCTION_ENV_IR}"
+          else
+            ENV_PAYLOAD="${PRODUCTION_ENV:-}"
+          fi
+          ;;
+      esac
+
+      if [ -n "$ENV_PAYLOAD" ] && [ -f "$ENV_PAYLOAD" ]; then
+        ENV_PAYLOAD="$(cat "$ENV_PAYLOAD")"
+      fi
+
+      echo "$CI_REGISTRY_PASSWORD" | docker login \
+        -u "$CI_REGISTRY_USER" \
+        --password-stdin \
+        "${REGISTRY_HOST}"
+
+      if docker manifest inspect "${IMAGE_TAG}" >/dev/null 2>&1; then
+        echo "Image found in registry: ${IMAGE_TAG}"
+      else
+        echo "Image missing — rebuilding ${IMAGE_TAG} from ${FULL_SHA}"
+        # shellcheck disable=SC2086
+        docker build \
+          --pull \
+          --provenance=false \
+          --sbom=false \
+          -f "${DOCKERFILE_PATH}" \
+          ${DOCKER_EXTRA_ARGS:-} \
+          -t "${IMAGE_TAG}" \
+          "${DOCKER_BUILD_CONTEXT}"
+        docker push "${IMAGE_TAG}"
+        echo "Pushed ${IMAGE_TAG}"
+      fi
+
+      echo "Triggering central deploy: app=${APP_NAME} env=${DEPLOY_ENV} image=${IMAGE_TAG} sha=${FULL_SHA}"
+      if ! RESPONSE="$(curl --fail-with-body -sS -X POST \
+          --form-string "token=${CENTRAL_DEPLOY_TRIGGER_TOKEN}" \
+          --form-string "ref=main" \
+          --form-string "variables[DEPLOY_MODE]=compose" \
+          --form-string "variables[UPSTREAM_APP_NAME]=${APP_NAME}" \
+          --form-string "variables[UPSTREAM_IMAGE_TAG]=${IMAGE_TAG}" \
+          --form-string "variables[UPSTREAM_SHA]=${FULL_SHA}" \
+          --form-string "variables[UPSTREAM_PROJECT_PATH]=${CI_PROJECT_PATH}" \
+          --form-string "variables[DEPLOY_ENV]=${DEPLOY_ENV}" \
+          --form-string "variables[ENV_CONTENT]=${ENV_PAYLOAD}" \
+          "${CI_API_V4_URL}/projects/devops%2Fcentral-deploy/trigger/pipeline")"; then
+        echo "ERROR: trigger request failed: ${RESPONSE:-no response}" >&2
+        exit 1
+      fi
+      printf '%s\n' "$RESPONSE" | sed -n 's/^{[^{}]*"web_url":"\([^"]*\)".*/Downstream pipeline: \1/p'
+      echo "ROLLBACK triggered for ${APP_NAME} -> ${FULL_SHA} (${DEPLOY_ENV})"

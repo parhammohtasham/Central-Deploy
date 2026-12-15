@@ -1,0 +1,129 @@
+# Shared Trivy gates for every app pipeline.
+# Include from deployments/*.yml. Do not include from the central-deploy receiver.
+#
+# trivy_fs runs after semgrep and before unit tests (MR, staging, main).
+# trivy_image_* runs after the image is pushed and before deploy (staging, main).
+# The full table is printed in the job log. The job fails only on TRIVY_SEVERITY_GATE.
+# Artifacts are not uploaded: this GitLab coordinator hostname is not resolvable
+# from the shared runners.
+#
+# False positives belong in the app repo's .trivyignore, not in this template.
+# Image is the Docker Hub mirror. DB, Java DB, and misconfig checks are the
+# GHCR mirror (nginx sends /v2/aquasecurity/ to the Nexus ghcr proxy).
+# Runners time out on ghcr.io; they must not use the upstream addresses below.
+
+variables:
+  # TRIVY_IMAGE: "<Your_mirror_host>/aquasec/trivy:0.76.1"
+  TRIVY_IMAGE: "aquasec/trivy:0.76.1"
+  # TRIVY_DB_REPOSITORY: "<Your_mirror_host>/aquasecurity/trivy-db:2"
+  TRIVY_DB_REPOSITORY: "ghcr.io/aquasecurity/trivy-db:2"
+  # TRIVY_JAVA_DB_REPOSITORY: "<Your_mirror_host>/aquasecurity/trivy-java-db:1"
+  TRIVY_JAVA_DB_REPOSITORY: "ghcr.io/aquasecurity/trivy-java-db:1"
+  # TRIVY_CHECKS_BUNDLE_REPOSITORY: "<Your_mirror_host>/aquasecurity/trivy-checks:2"
+  TRIVY_CHECKS_BUNDLE_REPOSITORY: "ghcr.io/aquasecurity/trivy-checks:2"
+  # DB download shares this budget. Default 5m dies on a slow mirror pull.
+  TRIVY_TIMEOUT: "15m"
+  TRIVY_SEVERITY_REPORT: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+  TRIVY_SEVERITY_GATE: "HIGH,CRITICAL"
+  TRIVY_FS_SCANNERS: "vuln,secret,misconfig"
+  TRIVY_IMAGE_SCANNERS: "vuln,secret"
+  TRIVY_IGNORE_UNFIXED: "false"
+  TRIVY_NO_PROGRESS: "true"
+  TRIVY_CACHE_DIR: ".trivycache/"
+
+.trivy_base:
+  image:
+    name: ${TRIVY_IMAGE}
+    entrypoint: [""]
+  tags:
+    - <YOUR_RUNNER_TAG_NAME>
+  interruptible: true
+  timeout: 20m
+  allow_failure: false
+  cache:
+    key: trivy-db-v0.76.1
+    paths:
+      - .trivycache/
+
+trivy_fs:
+  extends: .trivy_base
+  stage: security
+  needs:
+    - job: semgrep
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "staging"
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $PRODUCTION_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $STAGING_BRANCH
+  script:
+    - |
+      set -eu
+      echo "=== Trivy filesystem report (all severities) ==="
+      trivy fs \
+        --scanners "${TRIVY_FS_SCANNERS}" \
+        --severity "${TRIVY_SEVERITY_REPORT}" \
+        --exit-code 0 \
+        --format table \
+        .
+      echo "=== Trivy filesystem gate (${TRIVY_SEVERITY_GATE}) ==="
+      trivy fs \
+        --scanners "${TRIVY_FS_SCANNERS}" \
+        --severity "${TRIVY_SEVERITY_GATE}" \
+        --exit-code 1 \
+        --format table \
+        .
+
+.trivy_image:
+  extends: .trivy_base
+  stage: scan
+  variables:
+    GIT_STRATEGY: none
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+    TRIVY_AUTH_URL: "$REGISTRY_HOST"
+  script:
+    - |
+      set -eu
+      : "${IMAGE_TAG:?IMAGE_TAG is required}"
+      echo "=== Trivy image report (all severities): ${IMAGE_TAG} ==="
+      trivy image \
+        --scanners "${TRIVY_IMAGE_SCANNERS}" \
+        --pkg-types os,library \
+        --severity "${TRIVY_SEVERITY_REPORT}" \
+        --ignore-unfixed \
+        --exit-code 0 \
+        --format table \
+        "${IMAGE_TAG}"
+      echo "=== Trivy image gate (${TRIVY_SEVERITY_GATE}): ${IMAGE_TAG} ==="
+      trivy image \
+        --scanners "${TRIVY_IMAGE_SCANNERS}" \
+        --pkg-types os,library \
+        --severity "${TRIVY_SEVERITY_GATE}" \
+        --ignore-unfixed \
+        --exit-code 1 \
+        --format table \
+        "${IMAGE_TAG}"
+
+trivy_image_staging:
+  extends: .trivy_image
+  rules:
+    - if: $ROLLBACK_SHA
+      when: never
+    - if: $CI_COMMIT_BRANCH == "staging"
+    - if: $STAGING_BRANCH && $CI_COMMIT_BRANCH == $STAGING_BRANCH
+  needs:
+    - build_staging_image
+  variables:
+    IMAGE_TAG: "${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:staging-${CI_COMMIT_SHA}"
+
+trivy_image_production:
+  extends: .trivy_image
+  rules:
+    - if: $ROLLBACK_SHA
+      when: never
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $PRODUCTION_BRANCH && $CI_COMMIT_BRANCH == $PRODUCTION_BRANCH
+  needs:
+    - build_production_image
+  variables:
+    IMAGE_TAG: "${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:${CI_COMMIT_SHA}"

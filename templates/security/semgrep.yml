@@ -1,0 +1,81 @@
+# SAST scan for every app pipeline.
+# Include from deployments/*.yml. Do not include from the central-deploy receiver.
+#
+# semgrep runs after gitleaks and before trivy_fs (MR, staging, main).
+# Findings are printed in the job log and are not uploaded as artifacts.
+# The job fails on ERROR-severity findings (SEMGREP_SEVERITY_GATE).
+#
+# Uses Semgrep CE (`semgrep scan`). No SEMGREP_APP_TOKEN required.
+# Rules are the vendored p/default pack (assets/semgrep/p-default.yml),
+# written to /tmp/semgrep-rules.yml in before_script from
+# templates/security/semgrep-rules-payload.yml (gzip+base64 in the job
+# script file — not a CI env var, which hits ARG_MAX). No semgrep.dev and
+# no cross-project CI_JOB_TOKEN fetch. Refresh with:
+#   scripts/update-vendored-semgrep-rules.sh
+# `--config auto` cannot run with metrics off.
+#
+# Markdown / docs are excluded from code SAST (false positives like ws:// in
+# docs). Secrets in docs are still covered by gitleaks.
+# App repos can add more ignores via .semgrepignore or SEMGREP_EXCLUDE.
+
+include:
+  - local: '/templates/security/semgrep-rules-payload.yml'
+
+variables:
+  # Upstream image (default). Local Nexus mirror — uncomment when mirror is up:
+  # SEMGREP_IMAGE: "<Your_mirror_host>/semgrep/semgrep:1.183.0"
+  SEMGREP_IMAGE: "semgrep/semgrep:1.183.0"
+  SEMGREP_SEVERITY_GATE: "ERROR"
+  SEMGREP_SEND_METRICS: "off"
+  # Comma-separated gitignore-style paths excluded from code SAST (central policy).
+  # Append more per-app via deployments/*.yml if needed.
+  SEMGREP_EXCLUDE: "*.md,*.mdx,docs,**/docs/**"
+
+semgrep:
+  extends: .semgrep_rules_payload
+  stage: security
+  image:
+    name: ${SEMGREP_IMAGE}
+    entrypoint: [""]
+  tags:
+    - <YOUR_RUNNER_TAG_NAME>
+  interruptible: true
+  timeout: 20m
+  allow_failure: false
+  needs:
+    - job: gitleaks
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "staging"
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $PRODUCTION_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $STAGING_BRANCH
+  script:
+    - |
+      set -eu
+      exclude_args=()
+      IFS=',' read -r -a exclude_patterns <<< "${SEMGREP_EXCLUDE}"
+      for pattern in "${exclude_patterns[@]}"; do
+        pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+        pattern="${pattern%"${pattern##*[![:space:]]}"}"
+        [ -n "$pattern" ] || continue
+        exclude_args+=(--exclude "$pattern")
+      done
+      rules_file="/tmp/semgrep-rules.yml"
+      test -s "${rules_file}"
+      echo "=== Semgrep SAST report (all severities) ==="
+      echo "Excludes: ${SEMGREP_EXCLUDE}"
+      semgrep scan \
+        --config "${rules_file}" \
+        --metrics=off \
+        --disable-version-check \
+        "${exclude_args[@]}" \
+        .
+      echo "=== Semgrep SAST gate (severity=${SEMGREP_SEVERITY_GATE}) ==="
+      semgrep scan \
+        --config "${rules_file}" \
+        --metrics=off \
+        --disable-version-check \
+        --severity "${SEMGREP_SEVERITY_GATE}" \
+        --error \
+        "${exclude_args[@]}" \
+        .

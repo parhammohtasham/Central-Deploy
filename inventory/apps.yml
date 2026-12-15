@@ -1,0 +1,12 @@
+# Auto-generated inventory — host secrets live in CI variables.
+# mode: hybrid_include → app includes deployments/<file>.yml; deploy triggers central-deploy
+apps:
+  <YOUR_APP_NAME>:
+    deployment_file: deployments/<YOUR_APP_NAME>.yml
+    template: templates/<YOUR_TEMPLATE>.yml
+    stack: <YOUR_STACK>
+    staging:
+      mode: hybrid_include
+      deploy_mode: compose
+      app_key: <YOUR_APP_KEY>
+      deploy_path: /srv/<YOUR_APP_NAME>

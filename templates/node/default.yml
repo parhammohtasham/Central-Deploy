@@ -1,0 +1,46 @@
+# Node.js template (test + Docker build + compose trigger helpers).
+include:
+  - local: '/templates/common/stages.yml'
+  - local: '/templates/common/docker-build.yml'
+  - local: '/templates/common/deploy-trigger.yml'
+
+variables:
+  NODE_IMAGE: "node:20-alpine"
+  NPM_SCRIPT_TEST: "test"
+  NPM_SCRIPT_LINT: "lint"
+
+.node_test:
+  stage: test
+  image: $NODE_IMAGE
+  allow_failure: false
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - node_modules/
+  script:
+    - |
+      npm ci --verbose \
+        --fetch-retries=5 \
+        --fetch-timeout=300000 \
+        --maxsockets=1
+    - |
+      if npm run | grep -q "${NPM_SCRIPT_LINT}"; then
+        npm run "${NPM_SCRIPT_LINT}"
+      fi
+    - |
+      if npm run | grep -q "${NPM_SCRIPT_TEST}"; then
+        npm run "${NPM_SCRIPT_TEST}"
+      else
+        echo "No npm script '${NPM_SCRIPT_TEST}' — skipping tests"
+      fi
+
+.node_build:
+  extends: .build_docker_image
+  needs:
+    - job: unit_tests
+      optional: true
+
+.node_trigger_compose:
+  extends: .trigger_central_compose

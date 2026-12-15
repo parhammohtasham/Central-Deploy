@@ -1,0 +1,43 @@
+# Generic Python service (collectors, workers) — test helpers + shared includes.
+include:
+  - local: '/templates/common/stages.yml'
+  - local: '/templates/common/docker-build.yml'
+  - local: '/templates/common/deploy-trigger.yml'
+
+variables:
+  PYTHON_IMAGE: "python:3.12-slim"
+  PIP_REQUIREMENTS: "requirements.txt"
+  PIP_TEST_REQUIREMENTS: "requirements-test.txt"
+  PYTEST_ARGS: "-q"
+
+.python_service_test:
+  stage: test
+  image: $PYTHON_IMAGE
+  allow_failure: false
+  script:
+    - python -m pip install --disable-pip-version-check --upgrade pip
+    - |
+      if [ -f "${PIP_REQUIREMENTS}" ]; then
+        python -m pip install --disable-pip-version-check -r "${PIP_REQUIREMENTS}"
+      fi
+    - |
+      if [ -f "${PIP_TEST_REQUIREMENTS}" ]; then
+        python -m pip install --disable-pip-version-check -r "${PIP_TEST_REQUIREMENTS}"
+      fi
+    - |
+      if [ -f "${PIP_REQUIREMENTS}" ]; then
+        python -m pip install --disable-pip-version-check pip-audit
+        pip-audit -r "${PIP_REQUIREMENTS}" || true
+      fi
+    - |
+      if [ -d tests ] || ls test_*.py 2>/dev/null | grep -q .; then
+        python -m pytest ${PYTEST_ARGS}
+      else
+        echo "No tests directory — skipping pytest"
+      fi
+
+.python_service_build:
+  extends: .build_docker_image
+  needs:
+    - job: unit_tests
+      optional: true

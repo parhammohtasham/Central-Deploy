@@ -1,0 +1,21 @@
+# Go service template — test helpers + shared includes.
+include:
+  - local: '/templates/common/stages.yml'
+  - local: '/templates/common/docker-build.yml'
+  - local: '/templates/common/deploy-trigger.yml'
+
+variables:
+  GO_IMAGE: "golang:1.22-alpine"
+
+.go_test:
+  stage: test
+  image: $GO_IMAGE
+  allow_failure: false
+  script:
+    - go test ./...
+
+.go_build:
+  extends: .build_docker_image
+  needs:
+    - job: unit_tests
+      optional: true

@@ -1,0 +1,9 @@
+# Shared pipeline stages for app repos (via include → deployments → templates).
+# Security scanners share one stage and are ordered with needs:
+#   gitleaks → semgrep → trivy_fs → unit_tests → build → trivy image → deploy
+stages:
+  - security
+  - test
+  - build
+  - scan
+  - deploy

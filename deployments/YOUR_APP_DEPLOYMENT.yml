@@ -1,0 +1,67 @@
+# Sample Hybrid deployment — copy/rename to deployments/<app-name>.yml
+# and wire the app's .gitlab-ci.yml to include this file.
+#
+# App .gitlab-ci.yml:
+#   include:
+#     - project: 'devops/central-deploy'
+#       ref: main
+#       file: '/deployments/<app-name>.yml'
+#
+# Required central CI variables (per env, APP_KEY uppercased):
+#   <APP_KEY>_STAGING_HOST / <APP_KEY>_STAGING_USER
+#   <APP_KEY>_PRODUCTION_HOST / <APP_KEY>_PRODUCTION_USER
+# Plus group: SSH_PRIVATE_KEY, CENTRAL_DEPLOY_TRIGGER_TOKEN
+# Plus app protected: STAGING_ENV, PRODUCTION_ENV (optional .env payloads)
+
+include:
+  # Pick one stack template:
+  - local: '/templates/python/fastapi.yml'
+  # - local: '/templates/python/django.yml'
+  # - local: '/templates/python/service.yml'
+  # - local: '/templates/node/default.yml'
+  # - local: '/templates/laravel/default.yml'
+  # - local: '/templates/go/default.yml'
+
+  # Optional security scans:
+  - local: '/templates/security/trivy.yml'
+  - local: '/templates/security/gitleaks.yml'
+  - local: '/templates/security/semgrep.yml'
+
+  # Compose deploy (build + trigger + rollback). For ansible apps use:
+  # - local: '/templates/common/ansible-pipeline.yml'
+  - local: '/templates/common/compose-pipeline.yml'
+
+variables:
+  APP_NAME: "your-app-name"
+  APP_KEY: "YOUR_APP_NAME"
+  REGISTRY_IMAGE_PATH: "backend/your-app-name"
+  DEPLOY_PATH: "/srv/your-app-name"
+  # STAGING_BRANCH: "staging"   # defaults in compose-pipeline
+  # PRODUCTION_BRANCH: "main"
+
+unit_tests:
+  # Match the stack template above:
+  extends: .fastapi_unit_tests
+  # extends: .node_test
+  # extends: .laravel_test
+  # extends: .go_test
+  # extends: .python_service_test
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $PRODUCTION_BRANCH
+    - if: $CI_COMMIT_BRANCH == $STAGING_BRANCH
+
+# trigger_deploy_staging / trigger_deploy_production / rollback
+# come from compose-pipeline.yml (extends .trigger_central_compose).
+# Override only if you need custom needs/rules, e.g.:
+#
+trigger_deploy_staging:
+  extends: .trigger_central_compose
+  rules:
+    - if: $CI_COMMIT_BRANCH == "staging"
+  needs:
+    - build_staging_image
+  variables:
+    IMAGE_TAG: "${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:staging-${CI_COMMIT_SHA}"
+    DEPLOY_ENV: "staging"
+    ENV_CONTENT: $STAGING_ENV

@@ -1,0 +1,79 @@
+# Laravel template (Pest/PHPUnit + Docker build + compose trigger helpers).
+include:
+  - local: '/templates/common/stages.yml'
+  - local: '/templates/common/docker-build.yml'
+  - local: '/templates/common/deploy-trigger.yml'
+
+variables:
+  PHP_IMAGE: "php:8.5.12-cli-bookworm"
+  # COMPOSER_ARGS: "install --no-interaction --prefer-dist"
+  # Optional override, e.g. "php artisan test --compact"
+  # PHP_TEST_COMMAND: ""
+
+.laravel_test:
+  stage: test
+  image: $PHP_IMAGE
+  allow_failure: false
+  variables:
+    COMPOSER_ALLOW_SUPERUSER: "1"
+    DEBIAN_FRONTEND: noninteractive
+  script:
+    - |
+      apt-get update && apt-get install -y --no-install-recommends \
+        git unzip curl \
+        libzip-dev libicu-dev libsqlite3-dev \
+        libpng-dev libjpeg62-turbo-dev libfreetype6-dev \
+        libonig-dev libxml2-dev libgmp-dev \
+        $PHPIZE_DEPS \
+        && docker-php-ext-configure gd --with-freetype --with-jpeg \
+        && docker-php-ext-install -j"$(nproc)" \
+          intl zip sockets pdo_sqlite mbstring exif pcntl bcmath gd gmp \
+        && echo 'memory_limit=512M' > /usr/local/etc/php/conf.d/zz-memory-limit.ini \
+        && rm -rf /var/lib/apt/lists/*
+    - curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+    - composer ${COMPOSER_ARGS}
+    - |
+      # Test env from GitLab CI/CD variable ENV_TESTING (multiline .env content),
+      # same pattern as STAGING_ENV / PRODUCTION_ENV for deploy — never those.
+      # Set in the app project: Settings → CI/CD → Variables → ENV_TESTING
+      # (Type=Variable, unmasked; include a valid APP_KEY and sqlite test DB_*).
+      unset STAGING_ENV PRODUCTION_ENV PRODUCTION_ENV_IR 2>/dev/null || true
+      if [ -z "${ENV_TESTING:-}" ]; then
+        echo "ERROR: ENV_TESTING is empty."
+        echo "Add a multiline CI/CD variable ENV_TESTING on this project"
+        echo "(Settings → CI/CD → Variables) with test-only .env contents."
+        exit 1
+      fi
+      printf '%s' "$ENV_TESTING" > .env
+      chmod 600 .env
+      # Laravel also reads .env.testing when APP_ENV=testing
+      cp .env .env.testing
+      echo "ENV_TESTING staged ($(wc -l < .env) lines)"
+      FROM_FILE="$(grep -E '^APP_KEY=' .env | head -1 | cut -d= -f2- || true)"
+      if [ -z "${FROM_FILE}" ]; then
+        echo "ERROR: ENV_TESTING has no APP_KEY=... line (required for Filament/Livewire)."
+        exit 1
+      fi
+      export APP_KEY="${FROM_FILE}"
+      echo "Using test APP_KEY from ENV_TESTING (length=${#APP_KEY})"
+    - |
+      if [ -n "${PHP_TEST_COMMAND:-}" ]; then
+        eval "$PHP_TEST_COMMAND"
+      elif [ -f artisan ] && [ -f vendor/bin/pest ]; then
+        php artisan test --compact
+      elif [ -f vendor/bin/pest ]; then
+        vendor/bin/pest
+      elif [ -f vendor/bin/phpunit ]; then
+        vendor/bin/phpunit
+      else
+        echo "No Pest/PHPUnit binary — skipping tests"
+      fi
+
+.laravel_build:
+  extends: .build_docker_image
+  needs:
+    - job: unit_tests
+      optional: true
+
+.laravel_trigger_compose:
+  extends: .trigger_central_compose

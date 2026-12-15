@@ -1,0 +1,42 @@
+# Django / ansible-oriented Python services (build + ansible trigger helpers).
+include:
+  - local: '/templates/common/stages.yml'
+  - local: '/templates/common/docker-build.yml'
+  - local: '/templates/common/deploy-trigger.yml'
+
+variables:
+  PYTHON_IMAGE: "python:3.12-slim"
+  REGISTRY_DOCKER_REPO: "docker-hosted"
+
+.django_build:
+  stage: build
+  tags:
+    - build
+    - docker
+  script:
+    - |
+      set -eu
+      : "${REGISTRY_URL:?REGISTRY_URL is required}"
+      : "${REGISTRY_USER:?REGISTRY_USER is required}"
+      : "${REGISTRY_PASSWORD:?REGISTRY_PASSWORD is required}"
+      IMAGE_REPO="${REGISTRY_URL}/${REGISTRY_DOCKER_REPO}/${CI_PROJECT_NAME}"
+      IMAGE_TAG="${CI_COMMIT_SHORT_SHA}"
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        DEPLOY_TAG="latest"
+      else
+        DEPLOY_TAG="$CI_COMMIT_REF_SLUG"
+      fi
+      echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY_URL" -u "$REGISTRY_USER" --password-stdin
+      docker build \
+        --provenance=false \
+        --sbom=false \
+        ${DOCKER_PULL_REGISTRY:+--build-arg DOCKER_PULL_REGISTRY="$DOCKER_PULL_REGISTRY"} \
+        ${PIP_INDEX_URL:+--build-arg PIP_INDEX_URL="$PIP_INDEX_URL"} \
+        ${PIP_TRUSTED_HOST:+--build-arg PIP_TRUSTED_HOST="$PIP_TRUSTED_HOST"} \
+        ${PIP_EXTRA_INDEX_URL:+--build-arg PIP_EXTRA_INDEX_URL="$PIP_EXTRA_INDEX_URL"} \
+        -t "$IMAGE_REPO:$IMAGE_TAG" -t "$IMAGE_REPO:$DEPLOY_TAG" .
+      docker push "$IMAGE_REPO:$IMAGE_TAG"
+      docker push "$IMAGE_REPO:$DEPLOY_TAG"
+
+.django_trigger_ansible:
+  extends: .trigger_central_ansible

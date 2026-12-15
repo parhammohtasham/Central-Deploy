@@ -1,0 +1,41 @@
+# FastAPI / general Python API template (test + build helpers).
+# Deployments include this file and define concrete jobs.
+include:
+  - local: '/templates/common/stages.yml'
+  - local: '/templates/common/docker-build.yml'
+  - local: '/templates/common/deploy-trigger.yml'
+
+variables:
+  PYTHON_IMAGE: "python:3.12-slim"
+  PIP_REQUIREMENTS: "requirements.txt"
+  PIP_DEV_REQUIREMENTS: "requirements-dev.txt"
+  PYTEST_ARGS: "-q"
+
+.fastapi_unit_tests:
+  stage: test
+  image: $PYTHON_IMAGE
+  allow_failure: false
+  script:
+    - python -m pip install --disable-pip-version-check --upgrade pip
+    - |
+      if [ -f "${PIP_DEV_REQUIREMENTS}" ]; then
+        python -m pip install --disable-pip-version-check -r "${PIP_DEV_REQUIREMENTS}"
+      elif [ -f "${PIP_REQUIREMENTS}" ]; then
+        python -m pip install --disable-pip-version-check -r "${PIP_REQUIREMENTS}"
+      fi
+    - |
+      if [ -f "${PIP_REQUIREMENTS}" ]; then
+        python -m pip install --disable-pip-version-check pip-audit
+        pip-audit -r "${PIP_REQUIREMENTS}"
+      fi
+    - |
+      if command -v ruff >/dev/null 2>&1; then
+        ruff check app tests migrations 2>/dev/null || ruff check .
+      fi
+    - python -m pytest ${PYTEST_ARGS}
+
+.fastapi_build:
+  extends: .build_docker_image
+  needs:
+    - job: unit_tests
+      optional: true

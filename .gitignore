@@ -1,0 +1,7 @@
+.env
+.env.*
+*.pem
+*.key
+id_ed25519*
+.ci_deploy_key
+.DS_Store

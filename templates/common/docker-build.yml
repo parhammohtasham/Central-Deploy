@@ -1,0 +1,41 @@
+# Reusable Docker build/push job.
+# Required variables (set in deployments/*.yml or job):
+#   IMAGE_TAG          full registry tag to build & push
+# Optional:
+#   DOCKER_BUILD_CONTEXT  default "."
+#   DOCKERFILE_PATH       default "Dockerfile"
+#   DOCKER_EXTRA_ARGS     extra `docker build` args
+#   REGISTRY_HOST         default your registry host
+
+variables:
+  REGISTRY_HOST: "<YOUR_REGISTRY_HOST>"
+  DOCKER_BUILD_CONTEXT: "."
+  DOCKERFILE_PATH: "Dockerfile"
+  # BuildKit default provenance/SBOM attestations produce an OCI index that
+  # GitLab Container Registry rejects with "blob unknown to registry".
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+
+.build_docker_image:
+  stage: build
+  image: docker:24.0.5-cli
+  tags:
+    - <YOUR_RUNNER_TAG_NAME>
+  script:
+    - |
+      set -eu
+      : "${IMAGE_TAG:?IMAGE_TAG is required}"
+      echo "Building ${IMAGE_TAG}"
+      echo "$CI_REGISTRY_PASSWORD" | docker login \
+        -u "$CI_REGISTRY_USER" \
+        --password-stdin \
+        "${REGISTRY_HOST}"
+      docker build \
+        --pull \
+        --provenance=false \
+        --sbom=false \
+        -f "${DOCKERFILE_PATH}" \
+        ${DOCKER_EXTRA_ARGS:-} \
+        -t "${IMAGE_TAG}" \
+        "${DOCKER_BUILD_CONTEXT}"
+      docker push "${IMAGE_TAG}"
+      echo "Pushed ${IMAGE_TAG}"

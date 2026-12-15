@@ -1,0 +1,80 @@
+# Concrete Hybrid compose pipeline (build + trigger + rollback).
+# Requires (set in deployments/*.yml):
+#   APP_NAME, APP_KEY, REGISTRY_IMAGE_PATH, DEPLOY_PATH
+# Optional:
+#   STAGING_BRANCH (default staging), PRODUCTION_BRANCH (default main)
+# Env payload forwarded from app protected vars: STAGING_ENV, PRODUCTION_ENV.
+# Host/user/path are resolved by the receiver, never forwarded.
+#
+# Rollback: Run pipeline (web/api) with ROLLBACK_SHA + DEPLOY_ENV, then play
+# the manual rollback job. See templates/common/rollback.yml.
+
+include:
+  - local: '/templates/common/rollback.yml'
+
+variables:
+  STAGING_BRANCH: "staging"
+  PRODUCTION_BRANCH: "main"
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_BRANCH == "staging"
+
+build_staging_image:
+  extends: .build_docker_image
+  rules:
+    - if: $ROLLBACK_SHA
+      when: never
+    - if: $CI_COMMIT_BRANCH == "staging"
+  variables:
+    IMAGE_TAG: "${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:staging-${CI_COMMIT_SHA}"
+  needs:
+    - job: unit_tests
+      optional: true
+
+build_production_image:
+  extends: .build_docker_image
+  rules:
+    - if: $ROLLBACK_SHA
+      when: never
+    - if: $CI_COMMIT_BRANCH == "main"
+  variables:
+    IMAGE_TAG: "${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:${CI_COMMIT_SHA}"
+  needs:
+    - job: unit_tests
+      optional: true
+
+trigger_deploy_staging:
+  extends: .trigger_central_compose
+  rules:
+    - if: $ROLLBACK_SHA
+      when: never
+    - if: $CI_COMMIT_BRANCH == "staging"
+  needs:
+    # - trivy_image_staging
+    - build_staging_image
+  variables:
+    IMAGE_TAG: "${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:staging-${CI_COMMIT_SHA}"
+    DEPLOY_ENV: "staging"
+    ENV_CONTENT: $STAGING_ENV
+
+trigger_deploy_production:
+  extends: .trigger_central_compose
+  rules:
+    - if: $ROLLBACK_SHA
+      when: never
+    - if: $CI_COMMIT_BRANCH == "main"
+  needs:
+    # - trivy_image_production
+    - build_production_image
+  variables:
+    IMAGE_TAG: "${REGISTRY_HOST}/${REGISTRY_IMAGE_PATH}:${CI_COMMIT_SHA}"
+    DEPLOY_ENV: "production"
+    ENV_CONTENT: $PRODUCTION_ENV
+
+rollback:
+  extends: .rollback_compose
